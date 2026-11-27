@@ -1,0 +1,18 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon?
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Built macOS App Bundle & Compiled Scripts (generated at install time)
+BatteryWatchdog.app/
+*.scpt
+
+# Generated local plist or runtime artifacts
+com.user.batterywatchdog.plist
+*.log

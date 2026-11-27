@@ -1,0 +1,1015 @@
+#!/usr/bin/env python3
+"""
+BatteryWatchdog Management CLI
+Provides quick controls: status, pause, resume, stop, start, test, logs, uninstall.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+import json
+import subprocess
+import signal
+import re
+from pathlib import Path
+from datetime import datetime, timedelta
+
+CONFIG_DIR = Path.home() / ".config" / "battery-watchdog"
+CONFIG_FILE = CONFIG_DIR / "config.json"
+PAUSE_FILE = CONFIG_DIR / "pause_state.json"
+STATE_FILE = CONFIG_DIR / "runtime_state.json"
+IGNORED_FILE = CONFIG_DIR / "ignored_state.json"
+LOG_FILE = Path.home() / "Library" / "Logs" / "BatteryWatchdog" / "watchdog.log"
+PLIST_FILE = Path.home() / "Library" / "LaunchAgents" / "com.user.batterywatchdog.plist"
+SCRIPT_FILE = Path.home() / "Library" / "Application Support" / "BatteryWatchdog" / "watchdog.py"
+
+
+def format_etime(etime_str: str) -> str:
+    """Formats ps etime ([[dd-]hh:]mm:ss) into a human-friendly string (e.g. 1d 8h 39m or 39m 15s)."""
+    etime_str = etime_str.strip()
+    days = 0
+    if "-" in etime_str:
+        day_part, time_part = etime_str.split("-", 1)
+        try:
+            days = int(day_part)
+        except ValueError:
+            pass
+    else:
+        time_part = etime_str
+
+    parts = time_part.split(":")
+    try:
+        if len(parts) == 3:
+            h, m, s = int(parts[0]), int(parts[1]), int(parts[2])
+        elif len(parts) == 2:
+            h, m, s = 0, int(parts[0]), int(parts[1])
+        elif len(parts) == 1:
+            h, m, s = 0, 0, int(parts[0])
+        else:
+            return etime_str
+    except ValueError:
+        return etime_str
+
+    out = []
+    if days > 0:
+        out.append(f"{days}d")
+    if h > 0:
+        out.append(f"{h}h")
+    if m > 0 or (days == 0 and h == 0):
+        out.append(f"{m}m")
+    if days == 0 and h == 0 and s > 0:
+        out.append(f"{s}s")
+    return " ".join(out) if out else etime_str
+
+
+def format_duration(seconds: int, min_interval: int = 0) -> str:
+    """Formats duration in seconds to a human-readable string (e.g. < 20s, 40s or 2m 15s)."""
+    seconds = max(0, int(seconds))
+    if min_interval > 0 and seconds < min_interval:
+        return f"< {min_interval}s"
+    if seconds == 0:
+        return "< 20s"
+    if seconds < 60:
+        return f"{seconds}s"
+    m = seconds // 60
+    s = seconds % 60
+    if s == 0:
+        return f"{m}m"
+    return f"{m}m {s}s"
+
+
+def get_daemon_process():
+    """Returns PID of running watchdog process, or None."""
+    try:
+        res = subprocess.run(["pgrep", "-f", "BatteryWatchdog/watchdog.py"], capture_output=True, text=True)
+        pids = [int(p) for p in res.stdout.strip().splitlines() if p.isdigit()]
+        my_pid = os.getpid()
+        pids = [p for p in pids if p != my_pid]
+        return pids[0] if pids else None
+    except Exception:
+        return None
+
+
+def get_daemon_metrics(pid: int) -> tuple[str, str, str] | None:
+    """Returns (cpu, mem, uptime) strings for the daemon process, or None."""
+    try:
+        ps_res = subprocess.run(["ps", "-p", str(pid), "-o", "%cpu=,%mem=,etime="], capture_output=True, text=True)
+        parts = ps_res.stdout.strip().split()
+        if len(parts) >= 3:
+            cpu, mem, etime = parts[0], parts[1], parts[2]
+            return (cpu, mem, format_etime(etime))
+        return None
+    except Exception:
+        return None
+
+
+def get_daemon_stats(pid: int) -> str:
+    """Returns a clean human-readable summary of daemon CPU, memory, and uptime."""
+    metrics = get_daemon_metrics(pid)
+    if metrics:
+        cpu, mem, uptime = metrics
+        return f"CPU {cpu}%  •  Mem {mem}%  •  Uptime {uptime}"
+    try:
+        ps_res = subprocess.run(["ps", "-p", str(pid), "-o", "%cpu=,%mem=,etime="], capture_output=True, text=True)
+        out = ps_res.stdout.strip()
+        return out if out else "Unavailable"
+    except Exception:
+        return "Unavailable"
+
+
+def get_power_parts() -> tuple[str, str, str]:
+    """Parses `pmset -g batt` into (source, pct, status_detail)."""
+    try:
+        pm_res = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True)
+        lines = [l.strip() for l in pm_res.stdout.strip().splitlines() if l.strip()]
+        if not lines:
+            return ("Unknown", "", "")
+
+        source = lines[0]
+        src_match = re.search(r"'([^']+)'", source)
+        if src_match:
+            source = src_match.group(1)
+
+        if len(lines) < 2:
+            return (source, "", "")
+
+        detail = lines[1]
+        pct_match = re.search(r"(\d+%)", detail)
+        pct = pct_match.group(1) if pct_match else ""
+
+        # Extract status parts after percentage (e.g., "discharging; 2:28 remaining")
+        parts = [p.strip() for p in detail.split(";")]
+        state_bits = []
+        if len(parts) >= 2:
+            state_bits.append(parts[1])
+        if len(parts) >= 3:
+            rem = re.sub(r"\bpresent:\s*\w+", "", parts[2]).strip()
+            if rem and not rem.startswith("0:00") and "(no estimate)" not in rem:
+                state_bits.append(rem)
+
+        status_detail = ", ".join(b for b in state_bits if b)
+        if not pct and not status_detail:
+            return (source, "", detail)
+        return (source, pct, status_detail)
+    except Exception:
+        return ("Unknown", "", "")
+
+
+def get_power_state() -> str:
+    """Formats power state into a concise single-line string."""
+    source, pct, status_detail = get_power_parts()
+    if pct and status_detail:
+        return f"{source}  •  {pct} ({status_detail})"
+    if pct:
+        return f"{source}  •  {pct}"
+    if status_detail:
+        return f"{source}  •  {status_detail}"
+    return source
+
+
+def get_pause_state() -> tuple[str, int | None, str | None]:
+    """Reads pause state and returns (state, remaining_minutes, resume_time_str)."""
+    if PAUSE_FILE.exists():
+        try:
+            with open(PAUSE_FILE, "r") as f:
+                p_data = json.load(f)
+            p_until = p_data.get("paused_until", 0)
+            if p_until == -1:
+                return ("manual", None, None)
+            if p_until > time.time():
+                rem_min = max(1, int((p_until - time.time()) / 60))
+                resume_time = datetime.fromtimestamp(p_until).strftime('%I:%M %p')
+                return ("timed", rem_min, resume_time)
+            return ("expired", None, None)
+        except Exception:
+            return ("error", None, None)
+    return ("none", None, None)
+
+
+def get_monitoring_status(pid) -> tuple[str, str]:
+    """Returns (cli_label, clean_label) for current monitoring / pause state."""
+    p_state, rem_min, resume_time = get_pause_state()
+    if p_state == "manual":
+        return ("⏸️  PAUSED (Indefinitely until manual resume)", "⏸️ Paused (Until manually resumed)")
+    if p_state == "timed":
+        return (
+            f"⏸️  PAUSED ({rem_min} min remaining, resumes at {resume_time})",
+            f"⏸️ Paused ({rem_min}m left, resumes {resume_time})"
+        )
+    if p_state == "expired":
+        return ("▶️  ACTIVE (Pause period expired)", "▶️ Active")
+    if p_state == "error" or pid:
+        return ("▶️  ACTIVE", "▶️ Active")
+    return ("⏹️  INACTIVE", "⏹️ Inactive")
+
+
+def get_active_ignores() -> list[str]:
+    """Returns formatted list of active temporary 1-hour ignores."""
+    active_ig = []
+    if IGNORED_FILE.exists():
+        try:
+            with open(IGNORED_FILE, "r") as f:
+                ig_data = json.load(f)
+            now = time.time()
+            for name, exp in ig_data.get("names", {}).items():
+                if exp > now:
+                    rem_m = max(1, int((exp - now) / 60))
+                    active_ig.append(f"{name} ({rem_m}m)")
+            for p_str, exp in ig_data.get("pids", {}).items():
+                if exp > now:
+                    rem_m = max(1, int((exp - now) / 60))
+                    active_ig.append(f"PID {p_str} ({rem_m}m)")
+        except Exception:
+            pass
+    return active_ig
+
+
+def cmd_status(mode="cli"):
+    pid = get_daemon_process()
+    mon_cli, mon_ui = get_monitoring_status(pid)
+    power_str = get_power_state()
+    daemon_stats = get_daemon_stats(pid) if pid else None
+
+    tracked = []
+    if STATE_FILE.exists() and pid:
+        try:
+            with open(STATE_FILE, "r") as f:
+                s_data = json.load(f)
+            tracked = s_data.get("tracked_processes", [])
+        except Exception:
+            pass
+
+    wl_count = None
+    try:
+        if CONFIG_FILE.exists():
+            with open(CONFIG_FILE, "r") as f:
+                c_data = json.load(f)
+            wl_count = len(c_data.get("whitelisted_names", []))
+    except Exception:
+        pass
+
+    active_ig = get_active_ignores()
+
+    if mode == "summary":
+        svc_str = f"🟢 Running (PID {pid})" if pid else "🔴 Stopped"
+        p_state, rem_min, resume_time = get_pause_state()
+        if p_state == "manual":
+            mon_sum = "⏸️ Paused (Manual)"
+        elif p_state == "timed":
+            mon_sum = f"⏸️ Paused ({rem_min}m · {resume_time})"
+        elif pid or p_state in ("expired", "error"):
+            mon_sum = "▶️ Active"
+        else:
+            mon_sum = "⏹️ Inactive"
+
+        source, pct, status_detail = get_power_parts()
+        power_icon = "🔌" if "AC" in source else "🔋"
+        power_line = f"{source} · {pct}" if pct else source
+
+        # Pad labels to AppKit's 84pt tab stop (28pt intervals at 13pt system font) so all icons and values align vertically.
+        summary_lines = [
+            f"{to_unicode_bold('Service:')}\t\t{svc_str}",
+            f"{to_unicode_bold('Monitoring:')}\t{mon_sum}",
+            f"{to_unicode_bold('Power:')}\t\t{power_icon} {power_line}",
+        ]
+        if status_detail:
+            detail_ui = status_detail.replace(" remaining", " left")
+            detail_lower = detail_ui.lower()
+            if "discharging" in detail_lower:
+                state_icon = "⏳"
+            elif "not charging" in detail_lower:
+                state_icon = "🔌"
+            elif "charging" in detail_lower or "finishing charge" in detail_lower:
+                state_icon = "⚡"
+            elif "charged" in detail_lower:
+                state_icon = "✅"
+            else:
+                state_icon = "ℹ️"
+            summary_lines.append(f"{to_unicode_bold('State:')}\t\t{state_icon} {detail_ui}")
+
+        viol_str = f"⚠️ {len(tracked)}" if tracked else "✅ None"
+        summary_lines.append(f"{to_unicode_bold('Violations:')}\t{viol_str}")
+        if wl_count is not None:
+            wl_unit = "pattern" if wl_count == 1 else "patterns"
+            summary_lines.append(f"{to_unicode_bold('Whitelisted:')}\t⚪ {wl_count} {wl_unit}")
+
+        print("\n\n".join(summary_lines))
+        return
+
+    if mode == "ui":
+        sections = []
+
+        service_lines = []
+        if pid:
+            service_lines.append(f"{to_unicode_bold('Service:')} 🟢 Running (PID {pid})")
+            d_metrics = get_daemon_metrics(pid)
+            if d_metrics:
+                cpu, mem, uptime = d_metrics
+                service_lines.append(f"{to_unicode_bold('Daemon:')} CPU {cpu}% · Mem {mem}%")
+                service_lines.append(f"{to_unicode_bold('Uptime:')} {uptime}")
+            elif daemon_stats:
+                service_lines.append(f"{to_unicode_bold('Daemon:')} {daemon_stats}")
+        else:
+            service_lines.append(f"{to_unicode_bold('Service:')} 🔴 Stopped")
+            service_lines.append(f"{to_unicode_bold('Daemon:')} Not running")
+        sections.append("\n".join(service_lines))
+
+        mon_power_lines = []
+        p_state, rem_min, resume_time = get_pause_state()
+        if p_state == "manual":
+            mon_power_lines.append(f"{to_unicode_bold('Monitoring:')} ⏸️ Paused")
+            mon_power_lines.append(f"{to_unicode_bold('Resumes:')} Manually")
+        elif p_state == "timed":
+            mon_power_lines.append(f"{to_unicode_bold('Monitoring:')} ⏸️ Paused")
+            mon_power_lines.append(f"{to_unicode_bold('Resumes:')} {resume_time} ({rem_min}m left)")
+        elif pid or p_state in ("expired", "error"):
+            mon_power_lines.append(f"{to_unicode_bold('Monitoring:')} ▶️ Active")
+        else:
+            mon_power_lines.append(f"{to_unicode_bold('Monitoring:')} ⏹️ Inactive")
+
+        source, pct, status_detail = get_power_parts()
+        mon_power_lines.append(
+            f"{to_unicode_bold('Power:')} {source} · {pct}" if pct else f"{to_unicode_bold('Power:')} {source}"
+        )
+        if status_detail:
+            detail_ui = status_detail.replace(" remaining", " left")
+            mon_power_lines.append(f"{to_unicode_bold('State:')} {detail_ui}")
+        sections.append("\n".join(mon_power_lines))
+
+        if tracked:
+            viol_lines = [f"{to_unicode_bold('Tracked Violations:')} {len(tracked)}"]
+            for idx, t in enumerate(tracked):
+                if idx > 0:
+                    viol_lines.append("")
+                proc_name = os.path.basename(t["comm"])
+                dur_str = format_duration(t.get("sustained_seconds", 0))
+                rt_str = t.get("runtime", "N/A")
+                viol_lines.append(f"▸ {proc_name} (PID {t['pid']})")
+                viol_lines.append(f"  · Peak CPU: {t.get('max_cpu', 0):.1f}%")
+                if t.get("max_gpu", 0) > 0.5:
+                    viol_lines.append(f"  · Peak GPU: {t.get('max_gpu', 0):.1f}%")
+                viol_lines.append(f"  · High Usage: {dur_str}")
+                viol_lines.append(f"  · Uptime: {rt_str}")
+            sections.append("\n".join(viol_lines))
+        else:
+            sections.append(f"{to_unicode_bold('Tracked Violations:')} None")
+
+        footer_lines = []
+        if wl_count is not None:
+            footer_lines.append(f"{to_unicode_bold('Whitelisted:')} {wl_count} patterns")
+        if active_ig:
+            footer_lines.append(f"{to_unicode_bold('Temp Ignores:')} {len(active_ig)}")
+            for ig_item in active_ig[:5]:
+                footer_lines.append(f"  · {ig_item}")
+        if footer_lines:
+            sections.append("\n".join(footer_lines))
+
+        print("\n\n".join(sections))
+        return
+
+    print("=====================================================")
+    print("            🔋 Battery Watchdog Status               ")
+    print("=====================================================")
+    if pid:
+        print(f"Service:      🟢 RUNNING (PID {pid})")
+        print(f"Daemon Stats: {daemon_stats}")
+    else:
+        print("Service:      🔴 STOPPED (Daemon is not running)")
+
+    print(f"Monitoring:   {mon_cli}")
+    print(f"Power State:  {power_str}")
+
+    if STATE_FILE.exists() and pid:
+        print(f"Tracked Violations: {len(tracked)}")
+        for t in tracked:
+            rt_str = t.get("runtime", "N/A")
+            dur_str = format_duration(t.get("sustained_seconds", 0))
+            print(f"  • PID {t['pid']} ({os.path.basename(t['comm'])}) -> "
+                  f"Max CPU: {t.get('max_cpu', 0):.1f}%, Max GPU: {t.get('max_gpu', 0):.1f}%, "
+                  f"Sustained High Usage: {dur_str}, Total Uptime: {rt_str}")
+
+    if wl_count is not None:
+        print(f"Whitelisted:  ⚪ {wl_count} process patterns exempt from alerts")
+
+    if active_ig:
+        print(f"Active Ignores:  ⏳ {', '.join(active_ig[:5])}")
+
+    print("=====================================================")
+
+
+def cmd_whitelist(subargs):
+    if not CONFIG_FILE.exists():
+        print(f"❌ Config file not found at {CONFIG_FILE}")
+        return
+
+    try:
+        with open(CONFIG_FILE, "r") as f:
+            cfg = json.load(f)
+    except Exception as e:
+        print(f"❌ Error loading config: {e}")
+        return
+
+    wl = cfg.get("whitelisted_names", [])
+
+    lines_mode = "--lines" in subargs
+    ui_mode = any(a in ("--ui", "--clean", "--plain") for a in subargs)
+    clean_subargs = [a for a in subargs if a not in ("--ui", "--clean", "--plain", "--lines")]
+
+    if not clean_subargs or clean_subargs[0].lower() in ("list", "-l"):
+        if "--json" in clean_subargs or "-j" in clean_subargs:
+            print(json.dumps(wl))
+            return
+        if lines_mode:
+            for item in wl:
+                print(item)
+            return
+        if ui_mode:
+            if not wl:
+                print(f"{to_unicode_bold('Whitelisted:')} None")
+            else:
+                print(f"{to_unicode_bold('Whitelisted:')} {len(wl)} patterns\n")
+                for idx, item in enumerate(wl, 1):
+                    print(f"{idx}. {item}")
+            return
+        print("=====================================================")
+        print(f"       ⚪ Battery Watchdog Whitelist ({len(wl)} items)")
+        print("=====================================================")
+        if not wl:
+            print("  (No processes currently whitelisted)")
+        else:
+            for idx, item in enumerate(wl, 1):
+                print(f"  {idx:>2}. {item}")
+        print("-----------------------------------------------------")
+        print("To add:    battery-watchdog whitelist add <name>")
+        print("To remove: battery-watchdog whitelist remove <name>")
+        print("=====================================================")
+        return
+
+    action = clean_subargs[0].lower()
+    if action in ("json", "--json", "-j"):
+        print(json.dumps(wl))
+        return
+
+    if action in ("add", "a"):
+        targets = [t.strip() for t in clean_subargs[1:] if t.strip()]
+        if not targets:
+            print("Usage: battery-watchdog whitelist add <process_name> [more_names...]")
+            return
+        added = []
+        for t in targets:
+            if not any(w.lower() == t.lower() for w in wl):
+                wl.append(t)
+                added.append(t)
+        if added:
+            cfg["whitelisted_names"] = wl
+            with open(CONFIG_FILE, "w") as f:
+                json.dump(cfg, f, indent=2)
+            print(f"✅ Added to Whitelist: {', '.join(added)}")
+        else:
+            print(f"ℹ️ Item(s) already in Whitelist: {', '.join(targets)}")
+
+    elif action in ("remove", "rm", "delete", "del"):
+        targets = [t.strip().lower() for t in clean_subargs[1:] if t.strip()]
+        if not targets:
+            print("Usage: battery-watchdog whitelist remove <process_name> [more_names...]")
+            return
+        removed = []
+        new_wl = []
+        for w in wl:
+            if w.lower() in targets or (w.isdigit() and str(wl.index(w) + 1) in targets):
+                removed.append(w)
+            else:
+                new_wl.append(w)
+        if removed:
+            cfg["whitelisted_names"] = new_wl
+            with open(CONFIG_FILE, "w") as f:
+                json.dump(cfg, f, indent=2)
+            print(f"✅ Removed from Whitelist: {', '.join(removed)} (now monitored again)")
+        else:
+            print(f"ℹ️ No matching items found in Whitelist: {', '.join(targets)}")
+    else:
+        print(f"Unknown whitelist action: {action}")
+        print("Usage: battery-watchdog whitelist [list|add|remove|json]")
+
+
+def cmd_pause(duration_str="1h"):
+    now = time.time()
+    dur_map = {
+        "30m": 1800,
+        "1h": 3600,
+        "2h": 7200,
+        "4h": 14400,
+        "12h": 43200,
+        "manual": -1
+    }
+    seconds = dur_map.get(duration_str.lower())
+    if seconds is None:
+        # Try custom number of minutes or hours
+        if duration_str.lower().endswith("m"):
+            try:
+                seconds = int(duration_str[:-1]) * 60
+            except ValueError:
+                seconds = 3600
+        elif duration_str.lower().endswith("h"):
+            try:
+                seconds = int(duration_str[:-1]) * 3600
+            except ValueError:
+                seconds = 3600
+        else:
+            seconds = 3600
+
+    pause_until = (now + seconds) if seconds != -1 else -1
+    pause_data = {
+        "paused_until": pause_until,
+        "paused_at": now,
+        "duration_str": duration_str
+    }
+
+    with open(PAUSE_FILE, "w") as f:
+        json.dump(pause_data, f)
+
+    if pause_until == -1:
+        msg = "Battery Watchdog paused indefinitely until manually resumed."
+    else:
+        resume_t = datetime.fromtimestamp(pause_until).strftime('%I:%M %p')
+        msg = f"Battery Watchdog paused for {duration_str} (resumes at {resume_t})."
+
+    print(f"⏸️  {msg}")
+    subprocess.Popen(["osascript", "-e", f'display notification "{msg}" with title "🔋 Battery Watchdog"'],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def cmd_resume():
+    if PAUSE_FILE.exists():
+        PAUSE_FILE.unlink(missing_ok=True)
+        msg = "Battery Watchdog resumed! Monitoring is active."
+        print(f"▶️  {msg}")
+        subprocess.Popen(["osascript", "-e", f'display notification "{msg}" with title "🔋 Battery Watchdog"'],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        print("▶️  Watchdog was not paused.")
+
+
+def cmd_stop():
+    print("⏹️  Stopping Battery Watchdog daemon...")
+    if PLIST_FILE.exists():
+        subprocess.run(["launchctl", "unload", str(PLIST_FILE)], capture_output=True)
+    # Ensure any stray process is terminated
+    pid = get_daemon_process()
+    if pid:
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            pass
+    print("✅ Battery Watchdog stopped successfully.")
+    subprocess.Popen(["osascript", "-e", 'display notification "Battery Watchdog background monitoring stopped." with title "🔋 Battery Watchdog"'],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def cmd_start():
+    print("▶️  Starting Battery Watchdog daemon...")
+    # Unpause if was paused
+    if PAUSE_FILE.exists():
+        PAUSE_FILE.unlink(missing_ok=True)
+    if PLIST_FILE.exists():
+        subprocess.run(["launchctl", "load", "-w", str(PLIST_FILE)], capture_output=True)
+    time.sleep(1.0)
+    pid = get_daemon_process()
+    if pid:
+        print(f"✅ Battery Watchdog started successfully (PID {pid}).")
+        subprocess.Popen(["osascript", "-e", f'display notification "Battery Watchdog running in background (PID {pid})." with title "🔋 Battery Watchdog"'],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        # Fallback to direct launch if launchctl takes longer
+        subprocess.Popen([sys.executable, str(SCRIPT_FILE)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(0.5)
+        print("✅ Battery Watchdog started.")
+
+
+def cmd_restart():
+    cmd_stop()
+    time.sleep(1.0)
+    cmd_start()
+
+
+def cmd_test():
+    print("🧪 Running interactive test simulation with sound chime and pop-up...")
+    subprocess.run([sys.executable, str(SCRIPT_FILE), "--test"])
+
+
+def to_unicode_bold(text: str) -> str:
+    """Converts ASCII alphanumeric characters to Unicode Mathematical Sans-Serif Bold."""
+    res = []
+    for ch in text:
+        if 'A' <= ch <= 'Z':
+            res.append(chr(0x1D5D4 + ord(ch) - ord('A')))
+        elif 'a' <= ch <= 'z':
+            res.append(chr(0x1D5EE + ord(ch) - ord('a')))
+        elif '0' <= ch <= '9':
+            res.append(chr(0x1D7EC + ord(ch) - ord('0')))
+        else:
+            res.append(ch)
+    return ''.join(res)
+
+
+def format_log_line(line: str) -> str:
+    # If already bolded with Mathematical Sans-Serif Bold, return as is
+    if '\U0001D5D4' in line or '\U0001D5EE' in line or '\U0001D7EC' in line:
+        return line
+
+    # 1. High usage ended: replace 'Ran high for <dur>' or 'Sustained high usage: <dur>'
+    m_ended = re.search(r'-(?:\s+Ran high for|\s+Sustained high usage:)\s+([^()]+?)(?=\s+\(Peak CPU|\s+\[Total Uptime|\s+\[Runtime|\.)', line)
+    if m_ended:
+        dur = m_ended.group(1).strip()
+        bold_tag = f"[{to_unicode_bold(f'High Usage: {dur}')}]"
+        return re.sub(r'-(?:\s+Ran high for|\s+Sustained high usage:)\s+[^()]+?(?=\s+\(Peak CPU|\s+\[Total Uptime|\s+\[Runtime|\.)', f"- {bold_tag}", line)
+
+    # 2. High usage ongoing
+    m_ongoing = re.search(r'(?:High usage sustained for|Sustained high usage:)\s+([^()]+?)(?=\s+\(CPU|\s+\[Total Uptime|\s+\[Runtime)', line)
+    if m_ongoing:
+        dur = m_ongoing.group(1).strip()
+        bold_tag = f"[{to_unicode_bold(f'High Usage: {dur}')}]"
+        return re.sub(r'(?:High usage sustained for|Sustained high usage:)\s+([^()]+?)(?=\s+\(CPU|\s+\[Total Uptime|\s+\[Runtime)', bold_tag, line)
+
+    # 3. Sustained violation reached
+    m_viol = re.search(r'(?:Ran high for|Sustained high usage:)\s+([^()]+?)(?=\s+\(Peak CPU)', line)
+    if m_viol:
+        dur = m_viol.group(1).strip()
+        bold_tag = f"[{to_unicode_bold(f'High Usage: {dur}')}]"
+        return re.sub(r'(?:Ran high for|Sustained high usage:)\s+([^()]+?)(?=\s+\(Peak CPU)', bold_tag, line)
+
+    # 4. High usage detected (initial cycle)
+    if 'High usage detected:' in line and 'High Usage:' not in line:
+        bold_tag = f"[{to_unicode_bold('High Usage: < 20s')}]"
+        if ' - CPU:' in line:
+            return line.replace(' - CPU:', f' - {bold_tag} - CPU:')
+        else:
+            return f"{line} - {bold_tag}"
+
+    return line
+
+
+def format_log_line_ui(line: str) -> str:
+    """Formats a log line cleanly for macOS alert UI without divider dashes."""
+    formatted = format_log_line(line)
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    m = re.match(r"^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})\s+\[(\w+)\]\s+(.*)$", formatted)
+    if m:
+        date_str, time_str, level, body = m.groups()
+        if date_str == today_str:
+            ts = time_str
+        else:
+            try:
+                ts = datetime.strptime(date_str, "%Y-%m-%d").strftime("%b %d") + f", {time_str}"
+            except ValueError:
+                ts = f"{date_str} {time_str}"
+        lvl_prefix = ""
+        if level in ("WARNING", "WARN"):
+            lvl_prefix = "⚠️ "
+        elif level in ("ERROR", "CRITICAL"):
+            lvl_prefix = "❌ "
+        body = body.replace(" - [", " [").replace(" - CPU:", "  •  CPU:").replace(" , ", ", ")
+        return f"• {to_unicode_bold(ts)}  {lvl_prefix}{body}"
+    return f"• {formatted}"
+
+
+def cmd_logs(lines=25, ui_mode=False):
+    if LOG_FILE.exists():
+        res = subprocess.run(["tail", f"-n{lines}", str(LOG_FILE)], capture_output=True, text=True)
+        raw_lines = [l for l in res.stdout.splitlines() if l.strip()]
+        if ui_mode:
+            if not raw_lines:
+                print(f"{to_unicode_bold('Recent Activity:')} No log entries yet.")
+                return
+            print(f"{to_unicode_bold('Recent Activity:')} Last {len(raw_lines)} entries (newest first)\n")
+            print("\n\n".join(format_log_line_ui(l) for l in reversed(raw_lines)))
+            return
+        print(f"📜 Last {lines} log entries from {LOG_FILE}:")
+        print("-----------------------------------------------------")
+        formatted_lines = [format_log_line(l) for l in raw_lines]
+        print("\n".join(formatted_lines))
+    else:
+        print("No log file found yet.")
+
+
+def cmd_uninstall():
+    print("⚠️  Completely uninstalling Battery Watchdog...")
+    cmd_stop()
+    if PLIST_FILE.exists():
+        PLIST_FILE.unlink(missing_ok=True)
+    daemon_dir = SCRIPT_FILE.parent
+    if daemon_dir.exists():
+        subprocess.run(["rm", "-rf", str(daemon_dir)])
+    for cli_path in (
+        Path.home() / ".local" / "bin" / "battery-watchdog",
+        Path("/opt/homebrew/bin/battery-watchdog"),
+        Path("/usr/local/bin/battery-watchdog"),
+    ):
+        try:
+            if cli_path.is_symlink() or cli_path.exists():
+                cli_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    desktop_cmd = Path.home() / "Desktop" / "Battery Watchdog.command"
+    desktop_cmd.unlink(missing_ok=True)
+    app_bundle = Path.home() / "Applications" / "BatteryWatchdog.app"
+    if app_bundle.exists():
+        subprocess.run(["rm", "-rf", str(app_bundle)])
+    print("✅ Battery Watchdog has been completely uninstalled.")
+
+
+def get_process_info(pid: int) -> dict:
+    info = {"pid": pid, "app_name": f"PID {pid}", "comm": "Unknown", "cpu": 0.0, "mem": 0.0, "ram_str": "Unknown", "runtime": "Unknown"}
+    try:
+        res = subprocess.run(["ps", "-p", str(pid), "-o", "pid=,%cpu=,%mem=,rss=,etime=,comm="], capture_output=True, text=True)
+        parts = res.stdout.strip().split(None, 5)
+        if len(parts) >= 6:
+            _, cpu, mem, rss_kb, etime, comm = parts
+            rss_val = int(rss_kb)
+            if rss_val >= 1024 * 1024:
+                ram_str = f"{rss_val / (1024 * 1024):.2f} GB"
+            else:
+                ram_str = f"{rss_val / 1024:.1f} MB"
+            app_name = os.path.basename(comm)
+            if ".app" in comm:
+                m = re.search(r"/([^/]+\.app)", comm)
+                if m:
+                    app_name = m.group(1).replace(".app", "")
+            info.update({
+                "app_name": app_name,
+                "comm": comm,
+                "cpu": float(cpu),
+                "mem": float(mem),
+                "ram_str": ram_str,
+                "runtime": format_etime(etime)
+            })
+    except Exception:
+        pass
+    return info
+
+
+def execute_force_quit(pid: int) -> bool:
+    info = get_process_info(pid)
+    app_name = info["app_name"]
+    ram_str = info["ram_str"]
+
+    print(f"🛑 Force quitting {app_name} (PID {pid})...")
+    # Get children
+    child_pids = []
+    try:
+        c_res = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True)
+        child_pids = [int(p) for p in c_res.stdout.strip().splitlines() if p.isdigit()]
+    except Exception:
+        pass
+
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        print(f"PID {pid} already exited.")
+        return False
+    except PermissionError:
+        res = subprocess.run(["kill", "-9", str(pid)], capture_output=True)
+        if res.returncode != 0:
+            print(f"❌ Permission denied killing PID {pid}.")
+            return False
+
+    for cpid in child_pids:
+        try:
+            os.kill(cpid, signal.SIGKILL)
+        except OSError:
+            pass
+
+    # Remove from state file if present
+    if STATE_FILE.exists():
+        try:
+            with open(STATE_FILE, "r") as f:
+                s_data = json.load(f)
+            if "tracked_processes" in s_data:
+                s_data["tracked_processes"] = [p for p in s_data["tracked_processes"] if p.get("pid") != pid]
+                with open(STATE_FILE, "w") as f:
+                    json.dump(s_data, f)
+        except Exception:
+            pass
+
+    notif_msg = f"⚡ Force Quit {app_name} (PID {pid}, freed {ram_str})"
+    subprocess.Popen(["osascript", "-e", f'display notification "{notif_msg}" with title "🔋 Battery Watchdog" sound name "Sosumi"'],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    print(f"⚡ Successfully Force Quit {app_name} (PID {pid}, freed {ram_str}).")
+    return True
+
+
+def get_active_violators() -> list:
+    violators = []
+    seen_pids = set()
+
+    # 1. Check runtime state file
+    if STATE_FILE.exists():
+        try:
+            with open(STATE_FILE, "r") as f:
+                s_data = json.load(f)
+            for t in s_data.get("tracked_processes", []):
+                pid = t.get("pid")
+                if pid and pid not in seen_pids:
+                    info = get_process_info(pid)
+                    info["sustained_seconds"] = t.get("sustained_seconds", 0)
+                    info["max_cpu"] = t.get("max_cpu", info["cpu"])
+                    if t.get("runtime") and t.get("runtime") != "N/A":
+                        info["runtime"] = t.get("runtime")
+                    violators.append(info)
+                    seen_pids.add(pid)
+        except Exception:
+            pass
+
+    # 2. Check current processes >= 25% CPU
+    try:
+        ps_res = subprocess.run(["ps", "-A", "-o", "pid=,%cpu=,etime=,comm="], capture_output=True, text=True)
+        my_pid = os.getpid()
+        for line in ps_res.stdout.strip().splitlines():
+            parts = line.split(None, 3)
+            if len(parts) == 4:
+                try:
+                    pid = int(parts[0])
+                    cpu = float(parts[1])
+                    raw_etime = parts[2].strip()
+                    comm = parts[3].strip()
+                    if pid <= 1 or pid == my_pid or pid in seen_pids:
+                        continue
+                    if any(w in comm for w in ["kernel_task", "launchd", "WindowServer", "battery-watchdog", "watchdog.py"]):
+                        continue
+                    if cpu >= 25.0:
+                        info = get_process_info(pid)
+                        info["sustained_seconds"] = 0
+                        info["max_cpu"] = cpu
+                        info["runtime"] = format_etime(raw_etime)
+                        violators.append(info)
+                        seen_pids.add(pid)
+                except ValueError:
+                    continue
+    except Exception:
+        pass
+
+    return violators
+
+
+def cmd_list_violators(mode="table"):
+    violators = get_active_violators()
+    if mode == "json":
+        print(json.dumps(violators))
+        return
+    elif mode == "lines":
+        for v in violators:
+            sust = f" (sustained high usage: {format_duration(v['sustained_seconds'])})" if v.get("sustained_seconds") else ""
+            rt = f" [Total Uptime: {v.get('runtime', 'N/A')}]" if v.get("runtime") else ""
+            print(f"PID {v['pid']}: {v['app_name']}{rt} (CPU: {v['cpu']:.1f}%, RAM: {v['ram_str']}){sust}")
+        return
+
+    if not violators:
+        print("🟢 No high-consumption processes currently detected.")
+        return
+
+    print("=========================================================================")
+    print(f"       🛑 Active High-Consumption Processes ({len(violators)})")
+    print("=========================================================================")
+    for v in violators:
+        sust_str = f" (sustained high usage: {format_duration(v['sustained_seconds'])})" if v.get("sustained_seconds") else ""
+        rt_str = v.get("runtime", "N/A")
+        print(f"• PID {v['pid']:<6} | {v['app_name']:<20} | Total Uptime: {rt_str:<10} | CPU: {v['cpu']:>5.1f}% | RAM: {v['ram_str']:>8}{sust_str}")
+    print("=========================================================================")
+
+
+def cmd_force_quit(target=None):
+    if target:
+        if target.lower() == "all":
+            violators = get_active_violators()
+            if not violators:
+                print("🟢 No active violators to kill.")
+                return
+            for v in violators:
+                execute_force_quit(v["pid"])
+            return
+        elif target.isdigit():
+            execute_force_quit(int(target))
+            return
+        else:
+            print(f"Invalid target PID: {target}")
+            return
+
+    # Interactive mode
+    violators = get_active_violators()
+    if not violators:
+        print("🟢 No high-consumption processes are currently tracked.")
+        try:
+            choice = input("Enter a PID manually to force quit (or Enter to cancel): ").strip()
+            if choice.isdigit():
+                execute_force_quit(int(choice))
+        except (KeyboardInterrupt, EOFError):
+            print("\nCancelled.")
+        return
+
+    print("=====================================================")
+    print("        🛑 Select Process to Force Quit              ")
+    print("=====================================================")
+    for idx, v in enumerate(violators, start=1):
+        sust_str = f" ({v['sustained_seconds']}s sustained)" if v.get('sustained_seconds') else ""
+        print(f"  [{idx}] PID {v['pid']:<6} - {v['app_name']:<18} CPU: {v['cpu']:>5.1f}%, RAM: {v['ram_str']}{sust_str}")
+    print("-----------------------------------------------------")
+    print("  [A] ⚡ Force Quit ALL violators")
+    print("  [M] ✏️  Enter PID manually")
+    print("  [0] 🚪 Cancel")
+    print("=====================================================")
+
+    try:
+        choice = input("Select an option [1-{}, A, M, 0]: ".format(len(violators))).strip().lower()
+        if choice in ("0", "q", "exit", ""):
+            print("Cancelled.")
+            return
+        elif choice == "a":
+            for v in violators:
+                execute_force_quit(v["pid"])
+        elif choice == "m":
+            m_pid = input("Enter PID: ").strip()
+            if m_pid.isdigit():
+                execute_force_quit(int(m_pid))
+        elif choice.isdigit():
+            c_idx = int(choice)
+            if 1 <= c_idx <= len(violators):
+                target_proc = violators[c_idx - 1]
+                execute_force_quit(target_proc["pid"])
+            else:
+                print("Invalid selection.")
+        else:
+            print("Invalid selection.")
+    except (KeyboardInterrupt, EOFError):
+        print("\nCancelled.")
+
+
+def print_help():
+    print("""
+Usage: battery-watchdog <command> [options]
+
+Commands:
+  status               View service status, tracked violations, and power state
+  whitelist [add|rm]   Manage processes exempt from resource monitoring alerts
+  kill [PID|all]       Force quit high-consumption process and its child processes
+  violators [--json]   List currently tracked and high-consumption processes
+  pause [duration]     Pause monitoring (e.g. 30m, 1h, 2h, 4h, 12h, manual)
+  resume               Resume monitoring immediately
+  stop                 Halt background monitoring daemon
+  start                Start and enable background monitoring daemon
+  restart              Reload configuration and restart daemon
+  test                 Spawn safe 5s test to verify chime and pop-up dialog
+  logs [lines]         View recent operational logs
+  uninstall            Completely uninstall daemon, LaunchAgent, and shortcuts
+""")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        cmd_status()
+        sys.exit(0)
+
+    arg = sys.argv[1].lower()
+    if arg in ("status", "-s"):
+        if "--summary" in sys.argv[2:]:
+            cmd_status("summary")
+        elif any(a in ("--ui", "--clean", "--plain") for a in sys.argv[2:]):
+            cmd_status("ui")
+        else:
+            cmd_status("cli")
+    elif arg in ("whitelist", "wl"):
+        cmd_whitelist(sys.argv[2:])
+    elif arg in ("kill", "force-quit", "forcequit"):
+        t_pid = sys.argv[2] if len(sys.argv) > 2 else None
+        cmd_force_quit(t_pid)
+    elif arg in ("violators", "list-violators"):
+        if "--json" in sys.argv or "-j" in sys.argv:
+            mode = "json"
+        elif "--lines" in sys.argv or "-l" in sys.argv:
+            mode = "lines"
+        else:
+            mode = "table"
+        cmd_list_violators(mode)
+    elif arg == "pause":
+        dur = sys.argv[2] if len(sys.argv) > 2 else "1h"
+        cmd_pause(dur)
+    elif arg == "resume":
+        cmd_resume()
+    elif arg == "stop":
+        cmd_stop()
+    elif arg == "start":
+        cmd_start()
+    elif arg == "restart":
+        cmd_restart()
+    elif arg == "test":
+        cmd_test()
+    elif arg == "logs":
+        ui_mode = any(a in ("--ui", "--clean", "--plain") for a in sys.argv[2:])
+        non_flag_args = [a for a in sys.argv[2:] if a not in ("--ui", "--clean", "--plain")]
+        l_count = non_flag_args[0] if non_flag_args else 25
+        cmd_logs(l_count, ui_mode=ui_mode)
+    elif arg == "uninstall":
+        cmd_uninstall()
+    else:
+        print_help()
